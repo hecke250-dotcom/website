@@ -1,0 +1,1032 @@
+---
+title: "traffic_shaping"
+---
+
+import { Callout } from "@hive/design-system/hive-components/callout";
+import { Tabs } from "@hive/design-system/tabs";
+
+The `traffic_shaping` configuration object provides control over how the Hive Router manages
+connections and executes requests to your subgraph services.
+
+These settings are crucial for ensuring the router operates efficiently under load and for
+protecting your downstream subgraphs from being overwhelmed. For a detailed guide on how to tune
+these settings, see the [Performance Tuning & Traffic Shaping Guide](/docs/router/guides/performance-tuning).
+
+## `max_connections_per_host`
+
+- **Type:** `integer`
+- **Default:** `100`
+
+Limits how many requests the router sends at once to a single subgraph host. This acts as a
+safeguard to prevent overwhelming a subgraph with too many simultaneous requests. It also caps how
+many idle connections the router keeps in the pool for each host.
+
+When the limit is reached, further requests wait for a free slot. The wait counts toward the
+subgraph's [`request_timeout`](#request_timeout), and a request that can't get a slot in time fails
+with the `SUBGRAPH_REQUEST_SLOT_TIMEOUT` error code, while the router still returns data from other
+subgraphs. These requests never reach the subgraph, so the [circuit breaker](#circuit_breaker)
+ignores them. Use the `hive.router.subgraph.requests.pending` and
+`hive.router.subgraph.request.slot_wait.duration`
+[metrics](/docs/router/observability/metrics#http-client) to see how often requests wait.
+
+Set it to `0` to remove the limit. Requests then never wait for a slot, and the pool of idle
+connections has no size limit; [`pool_idle_timeout`](#pool_idle_timeout) still closes unused
+connections.
+
+```yaml title="router.config.yaml"
+traffic_shaping:
+  max_connections_per_host: 0
+```
+
+## `http_client_mode`
+
+- **Type:** `string`
+- **Default:** `shared`
+
+Controls how the router's [HTTP workers](/docs/router/configuration/http#workers) share HTTP clients
+and connection pools to subgraphs.
+
+- `shared` — one client for all workers. A connection opened by one worker can serve requests from
+  any other, so fewer connections stay open, but a subgraph response often has to wake up another
+  thread. This is the default.
+- `per_worker` — one client per worker, so a subgraph request stays on the worker that handles the
+  incoming request. It uses less CPU per request (about 9.5% less in our benchmark), but each
+  worker keeps its own idle connections, so more connections can stay open.
+  [`max_connections_per_host`](#max_connections_per_host) still caps the requests in flight.
+
+```yaml title="router.config.yaml"
+traffic_shaping:
+  http_client_mode: per_worker
+```
+
+## `entity_reuse`
+
+- **Type:** `boolean`
+- **Default:** `false`
+- **Environment Variable:** `ROUTER_TRAFFIC_SHAPING_ENTITY_REUSE`
+
+Copies entities that are already in the response instead of asking a subgraph for them again. An
+entity fetch often asks for entities that an earlier fetch already put in the response. With entity
+reuse enabled, the fetch copies those into place and leaves them out of the request. When it has
+every entity, the subgraph isn't called at all.
+
+A fetch copies only from the fetches it waits for. It may also wait for an earlier fetch to the same
+subgraph that asked for the same fields, when that gives it something to copy. Entities are never
+copied:
+
+- once the request has an error,
+- in mutations,
+- for fields a subgraph only resolves through `@provides`,
+- for entities whose representation has a missing or `null` field,
+- in fetches with `@fromContext` arguments, or input or output rewrites.
+
+```yaml title="router.config.yaml"
+traffic_shaping:
+  entity_reuse: true
+```
+
+## Inbound Options
+
+The following options are set under `traffic_shaping.router` and control behaviour of the router
+itself (i.e. how it handles incoming client requests).
+
+### `router.dedupe`
+
+Configures inbound in-flight request deduplication. When enabled, identical concurrent
+incoming GraphQL `query` requests are coalesced into a single execution, with the result shared
+among all waiting clients. Subscriptions are also deduplicated: N clients subscribing to the same
+operation with the same variables result in exactly one upstream subgraph connection, with events
+fanned out to all connected clients via a broadcast channel.
+
+This is distinct from the outbound `dedupe_enabled`, which deduplicates the requests the router
+sends to subgraphs.
+
+For a detailed explanation and tuning guidance see the
+[Request Deduplication section](/docs/router/guides/performance-tuning#request-deduplication) of
+the Performance Tuning guide.
+
+<Callout type="info">
+  When the built-in header allowlist below isn't enough, a custom plugin can
+  contribute its own partition to the dedupe fingerprint via
+  `add_inbound_dedupe_partition` - see the
+  [`on_http_request`](/docs/router/customizations/plugin-system/hooks#on_http_request),
+  [`on_graphql_params`](/docs/router/customizations/plugin-system/hooks#on_graphql_params),
+  and
+  [`on_graphql_validation`](/docs/router/customizations/plugin-system/hooks#on_graphql_validation)
+  hooks.
+</Callout>
+
+#### `router.dedupe.enabled`
+
+- **Type:** `boolean`
+- **Default:** `false`
+
+Enables or disables inbound in-flight request deduplication.
+
+```yaml
+traffic_shaping:
+  router:
+    dedupe:
+      enabled: true
+```
+
+#### `router.dedupe.headers`
+
+- **Type:** `string | object`
+- **Default:** `"all"`
+
+Controls which request headers are factored into the deduplication fingerprint. Header names are
+case-insensitive and validated as standard HTTP header names.
+
+| Value                | Behaviour                                                                       |
+| -------------------- | ------------------------------------------------------------------------------- |
+| `all`                | All headers are included in the fingerprint (default).                          |
+| `none`               | No headers are included — requests from different users may share an execution. |
+| `{ include: [...] }` | Only the listed header names are included.                                      |
+
+<Tabs items={["All (default)", "None", "Include"]}>
+
+<Tabs.Tab>
+
+```yaml
+traffic_shaping:
+  router:
+    dedupe:
+      enabled: true
+      headers: all
+```
+
+</Tabs.Tab>
+
+<Tabs.Tab>
+
+```yaml
+traffic_shaping:
+  router:
+    dedupe:
+      enabled: true
+      headers: none
+```
+
+</Tabs.Tab>
+
+<Tabs.Tab>
+
+```yaml
+traffic_shaping:
+  router:
+    dedupe:
+      enabled: true
+      headers:
+        include:
+          - authorization
+          - cookie
+```
+
+</Tabs.Tab>
+
+</Tabs>
+
+### `router.max_long_lived_clients`
+
+- **Type:** `integer`
+- **Default:** `128`
+
+```yaml
+traffic_shaping:
+  router:
+    max_long_lived_clients: 256
+```
+
+Limits the maximum number of concurrent long-lived client connections: WebSocket connections and
+HTTP streaming responses (SSE, Incremental Delivery, Multipart HTTP). When the limit is reached,
+new long-lived connection attempts are rejected with `503 Service Unavailable` and a
+`Retry-After: 5` response header. Regular HTTP requests (queries and mutations) are not affected.
+
+This limit only activates when at least one of WebSocket or Subscriptions is enabled. Setting it
+to `0` disables the limit entirely.
+
+### `router.request_timeout`
+
+- **Type:** `string`
+- **Default:** `60s`
+
+Maximum time the router will spend handling a single incoming client request, in duration string
+format (e.g. `60s` for 60 seconds, `1m` for 1 minute). The clock starts the moment the request is received and covers the entire pipeline — HTTP body recieving, parsing, validation, query planning, and execution —
+until a response is sent back to the client.
+
+If a request exceeds this duration, it is aborted and the client receives a `504 Gateway Timeout` response with a `GATEWAY_TIMEOUT` error.
+
+```yaml
+traffic_shaping:
+  router:
+    request_timeout: 60s
+```
+
+> This is distinct from the outbound [`request_timeout`](#request_timeout), which bounds how long the router waits for an individual subgraph response.
+
+### `router.keep_alive`
+
+- **Type:** `string`
+- **Default:** `5s`
+- **Environment Variable:** `ROUTER_HTTP_KEEP_ALIVE`
+
+How long the router's HTTP server waits for a follow-up request on an idle keep-alive connection
+before closing it, in duration string format (e.g. `80s`, `1m`). Applies to both the main server and
+the dedicated subscription callback server.
+
+Set this above the idle timeout of any reverse proxy sitting in front of the router, so the proxy
+closes an idle connection first rather than reusing a socket the router has already dropped.
+
+```yaml
+traffic_shaping:
+  router:
+    keep_alive: 80s
+```
+
+Setting it to `0s` disables keep-alive entirely.
+
+### `router.compression` (Client ↔ Router)
+
+Controls HTTP compression between the client and the router: compressing responses sent to the
+client, and decompressing requests received from the client. `gzip`, `deflate`, `br` (Brotli), and
+`zstd` are supported in both directions.
+
+Note: this is unrelated to the outbound [`compression`](#compression-router--subgraphs) option below,
+which controls compression between the router and subgraphs.
+
+```yaml title="router.config.yaml"
+traffic_shaping:
+  router:
+    compression:
+      response:
+        enabled: true
+        algorithms:
+          - kind: gzip
+          - kind: zstd
+            level: 3
+          - kind: br
+            quality: 5
+          - kind: deflate
+        min_size: 1KiB
+      request:
+        enabled: true
+        algorithms: [gzip, zstd, br, deflate]
+```
+
+#### `router.compression.request.enabled`
+
+- **Type:** `boolean`
+- **Default:** `true`
+
+Enables or disables decompressing requests received from the client. When disabled, a request
+carrying a `Content-Encoding` header is rejected with `415 Unsupported Media Type` instead of
+being decompressed.
+
+#### `router.compression.request.algorithms`
+
+- **Type:** `("gzip" | "deflate" | "br" | "zstd")[]`
+- **Default:** `[gzip, zstd, br, deflate]`
+
+The algorithms the router accepts in a client's `Content-Encoding` header. A request encoded with
+an algorithm not listed here (or stacked, e.g. `gzip, br`) is rejected with
+`415 Unsupported Media Type`.
+
+#### `router.compression.response.enabled`
+
+- **Type:** `boolean`
+- **Default:** `true`
+
+Enables or disables compressing responses sent to the client.
+
+#### `router.compression.response.algorithms`
+
+- **Type:** `array`
+- **Default:** `[{ kind: gzip }, { kind: zstd, level: 3 }, { kind: br, quality: 5 }, { kind: deflate }]`
+
+The list of algorithms the router is allowed to compress responses with, and their tuning. The
+router picks the entry from this list whose `kind` best matches the client's `Accept-Encoding`
+preference; a client asking only for an algorithm that isn't listed here gets an uncompressed
+response instead. The list's order only matters as a tie-breaker when the client's preferences
+don't disambiguate.
+
+Each entry is a `kind` plus, for `br` and `zstd`, inline tuning:
+
+- `{ kind: gzip }`
+- `{ kind: deflate }`
+- `{ kind: br, quality: <0-11> }` — Brotli quality, from `0` (fastest, worst ratio) to `11`
+  (slowest, best ratio). Defaults to `5`.
+- `{ kind: zstd, level: <1-22> }` — Zstandard level, from `1` (fastest, worst ratio) to `22`
+  (slowest, best ratio). Defaults to `3`.
+
+#### `router.compression.response.min_size`
+
+- **Type:** `string`
+- **Default:** `1KiB`
+
+Responses smaller than this size (human-readable, e.g. `1KiB`, `10KB`) are sent uncompressed,
+since compressing small payloads costs more CPU than it saves in bytes transferred. Streamed
+responses (SSE, Incremental Delivery, Multipart HTTP) are never compressed regardless of size.
+
+### `router.tls` (Client ↔ Router)
+
+Use this configuration field to make the router serve HTTPS traffic (TLS) and optionally require client certificates (mTLS).
+For a conceptual overview and step-by-step setup, see [TLS & mTLS](/docs/router/security/tls).
+
+- `cert_file` (**required**): Router server certificate file path, or a list of certificate file
+  paths.
+- `key_file` (**required**): Router server private key file path.
+- `client_auth.cert_file` (optional): Trusted client CA certificate file path, or a list of
+  certificate file paths.
+- `client_auth.required` (optional, default `true`): Whether client certificates are required when
+  `client_auth` is set.
+
+```yaml title="router.config.yaml"
+traffic_shaping:
+  router:
+    tls:
+      cert_file: /etc/router/tls/server.crt
+      key_file: /etc/router/tls/server.key
+```
+
+```yaml title="router.config.yaml"
+traffic_shaping:
+  router:
+    tls:
+      cert_file:
+        - /etc/router/tls/server.crt
+        - /etc/router/tls/intermediate.crt
+      key_file: /etc/router/tls/server.key
+      client_auth:
+        cert_file: /etc/router/tls/client-ca.crt
+        required: true
+```
+
+## Outbound Options
+
+The following options (`allow_only_http2`, `automatic_persisted_queries`, `circuit_breaker`,
+`compression`, `dedupe_enabled`,
+`forward_operation_name`, `max_aliases_per_request`, `pool_idle_timeout`, `request_timeout`, `tls`,
+and `websocket`) can be set
+globally for all subgraphs or overridden on a per-subgraph basis by nesting them under the
+subgraph's name within the `traffic_shaping` map.
+
+For example, the following example shows how to set global defaults and override them for a specific
+subgraph named `products`:
+
+```yaml
+traffic_shaping:
+  max_connections_per_host: 150
+  all:
+    pool_idle_timeout: 60s
+  subgraphs:
+    products:
+      dedupe_enabled: false
+      pool_idle_timeout: 120s
+```
+
+### `allow_only_http2`
+
+- **Type:** `boolean`
+- **Default:** `false`
+
+Forces HTTP/2 for requests to subgraphs. When enabled:
+
+- For plain HTTP connections, it will use [HTTP/2 cleartext (h2c)](https://datatracker.ietf.org/doc/html/rfc7540).
+- For HTTPS connections, it also requires HTTP/2.
+
+This means subgraph requests will **never** fall back to HTTP/1.1, and the router will fail to
+connect if the subgraph does not support HTTP/2.
+
+```yaml
+traffic_shaping:
+  all:
+    allow_only_http2: true
+```
+
+### `automatic_persisted_queries`
+
+- **Type:** `boolean`
+- **Default:** `false`
+
+Sends subgraph requests as Automatic Persisted Queries (APQ): only the SHA-256 hash of the query is
+sent, in `extensions.persistedQuery`.
+
+- When a subgraph doesn't know the hash yet (`PERSISTED_QUERY_NOT_FOUND`), the router sends the
+  request again with the query, so the subgraph can store it.
+- When a subgraph answers with `PERSISTED_QUERY_NOT_SUPPORTED`, or fails the hash-only request but
+  answers the same query sent in full (a server without APQ support), the router sends the full
+  query and stops using APQ for that subgraph for 5 minutes, then tries again.
+- A hash-only request that fails for another reason (for example, auth or overload) is sent once
+  more as a plain query. If that fails too, APQ stays enabled.
+- Mutations are only retried on `PERSISTED_QUERY_NOT_FOUND` and `PERSISTED_QUERY_NOT_SUPPORTED`,
+  since an error doesn't prove that a mutation didn't run. Disable APQ for a subgraph without APQ
+  support that only receives mutations.
+
+Only queries and mutations sent over HTTP use APQ; subscriptions don't.
+
+```yaml title="router.config.yaml"
+traffic_shaping:
+  all:
+    automatic_persisted_queries: true
+  subgraphs:
+    reviews:
+      automatic_persisted_queries: false
+```
+
+<Callout type="info">
+  A [plugin](/docs/router/customizations/plugin-system/hooks) that changes the
+  query should do it in `on_subgraph_execute`, so the hash covers the changed
+  query. A plugin that rewrites the request body in `on_subgraph_http_request`
+  needs APQ disabled for that subgraph.
+</Callout>
+
+### `circuit_breaker`
+
+- **Type:** `object | null`
+- **Default:** `null` (disabled)
+
+The circuit breaker is disabled unless a `circuit_breaker` block is configured with
+`enabled: true`. When active, it monitors subgraph request failures and opens once the configured
+threshold is exceeded. While open, requests are immediately rejected with a
+`SUBGRAPH_CIRCUIT_BREAKER_REJECTED` error instead of waiting for the subgraph. After
+`reset_timeout` elapses, the circuit enters a half-open state and allows probe requests through. If
+those probes stay below the configured error threshold, the circuit closes again; otherwise, it
+returns to the open state.
+
+For a detailed explanation and tuning guidance see the
+[Circuit Breaker section](/docs/router/guides/performance-tuning#circuit-breaker) of the Performance
+Tuning guide.
+
+#### `circuit_breaker.enabled`
+
+- **Type:** `boolean`
+- **Default:** `false`
+
+Enables or disables the circuit breaker for the subgraph(s). When omitted in a per-subgraph
+`circuit_breaker` block, the value inherits from the global `traffic_shaping.all.circuit_breaker`
+configuration.
+
+#### `circuit_breaker.error_threshold`
+
+- **Type:** `string`
+- **Default:** `50%`
+
+The error rate (as a percentage string) above which the circuit breaker opens. For example, `50%`
+means the circuit trips when 50% or more of requests in the evaluation window fail. When omitted in
+a per-subgraph override, the value falls back to the global configuration.
+
+#### `circuit_breaker.volume_threshold`
+
+- **Type:** `integer`
+- **Default:** `5`
+
+Size of the rolling window the breaker uses to track call outcomes. The first `volume_threshold`
+calls fill the window; from then on, every subsequent call triggers an error-rate check over the
+most recent `volume_threshold` outcomes. This prevents the circuit from tripping due to a handful
+of failures during low-traffic periods. When omitted in a per-subgraph override, the value falls
+back to the global configuration.
+
+#### `circuit_breaker.reset_timeout`
+
+- **Type:** `string`
+- **Default:** `30s`
+
+The duration the circuit breaker stays open before transitioning to a half-open state and allowing
+probe calls through to test whether the subgraph has recovered. Accepts a duration string (e.g.
+`30s`, `1m`). When omitted in a per-subgraph override, the value falls back to the global
+configuration.
+
+#### `circuit_breaker.half_open_attempts`
+
+- **Type:** `integer`
+- **Default:** `10`
+
+Size of the rolling sample of probe requests collected while the breaker is in the half-open state
+after `reset_timeout` has elapsed. The breaker fills this sample first; the next probe after the
+sample is full is the one whose result is evaluated against `error_threshold` to decide whether
+to transition back to **closed** (resuming normal traffic) or back to **open** (waiting for
+another `reset_timeout` window). In practice the breaker needs at least `half_open_attempts + 1`
+probe calls before it can transition out of half-open.
+
+Lower values make recovery faster but more aggressive; higher values gather more samples before
+re-closing the circuit. When omitted in a per-subgraph override, the value falls back to the
+global configuration.
+
+#### `circuit_breaker.error_status_codes`
+
+- **Type:** `(integer | string)[]`
+- **Default:** `[500, 502, 503, 504]`
+
+The list of HTTP status codes returned by the subgraph that should be counted as failures by the
+circuit breaker. Only responses whose status code matches an entry in this list are recorded as
+failures. Responses with any other status code (including other 4xx/5xx codes) are treated as
+successes from the circuit breaker's perspective. When omitted in a per-subgraph override, the
+value falls back to the global configuration.
+
+Each entry may be either:
+
+- **An exact HTTP status code**, given as an integer or its string form: `500`, `503`, `"503"`.
+- **A wildcard pattern**, given as a string. Two pattern forms are accepted (case-insensitive):
+  - `"5xx"` (or any `[1-5]xx`) matches every status in the corresponding 100-code range. For
+    example, `"5xx"` matches `500`–`599`.
+  - `"50x"` (or any `[1-5][0-9]x`) matches every status in the corresponding 10-code range. For
+    example, `"50x"` matches `500`–`509`, `"52x"` matches `520`–`529`.
+
+Exact codes and wildcards can be mixed freely in the same list:
+
+```yaml title="router.config.yaml"
+traffic_shaping:
+  all:
+    circuit_breaker:
+      enabled: true
+      error_status_codes: [501, "5xx", "52x"]
+```
+
+<Callout type="info">
+  When a subgraph response matches one of the configured `error_status_codes`,
+  the original response from the subgraph (status, body, and headers) is still
+  surfaced to the client. The breaker counts it as a failure for trip-evaluation
+  purposes only, it does not alter the response. This preserves the pre-existing
+  behavior of the router for subgraphs that legitimately return error status
+  codes.
+</Callout>
+
+**Example: global circuit breaker with a per-subgraph override**
+
+```yaml title="router.config.yaml"
+traffic_shaping:
+  all:
+    circuit_breaker:
+      enabled: true
+      error_threshold: 50%
+      volume_threshold: 5
+      reset_timeout: 30s
+  subgraphs:
+    payments:
+      circuit_breaker:
+        volume_threshold: 3 # more sensitive for the payments subgraph; other settings inherit from global
+```
+
+### `compression` (Router ↔ Subgraphs)
+
+Controls compression of request bodies the router sends to subgraphs, and the `Accept-Encoding`
+header it advertises for the responses it gets back. `gzip`, `deflate`, `br` (Brotli), and `zstd`
+are supported.
+
+Note: this is unrelated to the inbound [`router.compression`](#routercompression-client--router)
+option above, which controls compression between the client and the router.
+
+<Callout type="info">
+  Decompressing subgraph responses is always on and unconfigured — the router
+  transparently decompresses any subgraph response carrying a recognized
+  `Content-Encoding`, regardless of the `compression.request` or
+  `compression.response.accept_encoding` settings.
+</Callout>
+
+<Callout type="info">
+  A subgraph response with `Content-Encoding: identity` (the [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110#name-identity-2)
+  token meaning "no encoding"), or with an empty `Content-Encoding` value, is
+  treated the same as a response with no `Content-Encoding` header at all: the
+  body is passed through unchanged rather than failing with a decompression
+  error. Only an unrecognized compression algorithm surfaces a decompression
+  error.
+</Callout>
+
+```yaml title="router.config.yaml"
+traffic_shaping:
+  all:
+    compression:
+      request:
+        enabled: false
+        algorithm:
+          kind: gzip
+      response:
+        accept_encoding:
+          publish: true
+          algorithms: [gzip, deflate, br, zstd]
+  subgraphs:
+    accounts:
+      compression:
+        request:
+          enabled: true
+          algorithm:
+            kind: zstd
+            level: 5
+        response:
+          accept_encoding:
+            publish: false
+```
+
+<Callout type="info">
+  A per-subgraph `compression` block fully **replaces** the `all` default
+  rather than merging field-by-field — setting only `request.enabled` for a
+  subgraph also resets `request.algorithm` back to its own default (`gzip`),
+  and `response.accept_encoding` back to its own default, rather than
+  inheriting the values configured in `all`.
+</Callout>
+
+#### `compression.request.enabled`
+
+- **Type:** `boolean`
+- **Default:** `false`
+
+Enables or disables compressing request bodies sent to the subgraph. This is opt-in and disabled
+by default, since compressing unconditionally could break a subgraph that doesn't decompress.
+
+#### `compression.request.algorithm`
+
+- **Type:** `object`
+- **Default:** `{ kind: gzip }`
+
+The single algorithm to compress with, and its tuning for `br`/`zstd`. Only relevant when
+`compression.request.enabled` is `true`. 
+
+This field is a single choice, not an allow-list: the router doesn't negotiate with the subgraph, it unilaterally picks
+one algorithm and sends it.
+
+- `{ kind: gzip }`
+- `{ kind: deflate }`
+- `{ kind: br, quality: <0-11> }` — defaults to `5`.
+- `{ kind: zstd, level: <1-22> }` — defaults to `3`.
+
+#### `compression.response.accept_encoding.publish`
+
+- **Type:** `boolean`
+- **Default:** `true`
+
+Enables or disables sending the `Accept-Encoding` header to the subgraph. When disabled, the
+router sends no `Accept-Encoding` header at all, leaving it up to the subgraph whether to
+compress its response — the router still transparently decompresses any recognized
+`Content-Encoding` it gets back regardless of this setting.
+
+#### `compression.response.accept_encoding.algorithms`
+
+- **Type:** `("gzip" | "deflate" | "br" | "zstd")[]`
+- **Default:** `[gzip, deflate, br, zstd]`
+
+The algorithms advertised in the `Accept-Encoding` header sent to the subgraph, in preference
+order. Order matters here: some subgraphs pick the first algorithm they support from this list
+rather than their own preferred one, so this is a preference list, not just an allow-list. It
+only controls what the router asks for — the router always transparently decompresses any of
+`gzip`, `deflate`, `br`, or `zstd` it receives back, regardless of this setting.
+
+An empty list is equivalent to `publish: false`.
+
+### `dedupe_enabled`
+
+- **Type:** `boolean`
+- **Default:** `true`
+
+Enables or disables in-flight request deduplication. When `true`, identical, concurrent requests to
+a subgraph are coalesced into a single request, with the response being shared among all clients.
+
+### `forward_operation_name`
+
+- **Type:** `boolean`
+- **Default:** `false`
+
+When enabled, the client's operation name is forwarded to subgraphs. The name is injected into both
+the subgraph query document and the `operationName` JSON field, formatted as
+`<client_operation_name>__<fetch_node_id>`.
+
+This is opt-in and disabled by default. A per-subgraph setting takes precedence over the value set
+under `all`.
+
+```yaml title="router.config.yaml"
+traffic_shaping:
+  all:
+    # Forward the operation name to every subgraph
+    forward_operation_name: true
+  subgraphs:
+    products:
+      # Override the global setting for a specific subgraph
+      forward_operation_name: false
+```
+
+<Callout type="info">
+  The forwarded name is generated at execution time rather than during query
+  planning. This keeps query plans anonymous so they can be cached and shared
+  across instances, without leaking client operation names between them.
+</Callout>
+
+### `max_aliases_per_request`
+
+- **Type:** `integer`
+- **Default:** not set (no limit)
+
+The maximum number of aliased `_entities` fields the router puts in a single entity request to a
+subgraph. A per-subgraph value takes precedence over the value set under `all`.
+
+The router aliases `_entities` fields in two cases:
+
+- **Entity batching.** Entity fetches to the same subgraph that run in parallel are batched into a
+  single request, with one alias per distinct fetch (`_e0`, `_e1`, ...). Batches with more aliases
+  than the limit are split into several batches that run in parallel.
+- **[Contextual arguments](/docs/router/guides/contextual-arguments).** Entities whose ancestors
+  hold different `@fromContext` values can't share one `_entities` field, so the field is repeated
+  once per distinct group of values (`_entities_0`, `_entities_1`, ...). Groups that don't fit in
+  the limit are sent in additional requests that run in parallel. In a batched fetch, every group
+  repeats all batch aliases, so each request carries `limit / batch aliases` groups, at least one.
+
+For example, with a limit of `5`, a fetch with 12 distinct context value groups is sent as three
+requests carrying 5, 5 and 2 groups.
+
+```yaml title="router.config.yaml"
+traffic_shaping:
+  all:
+    max_aliases_per_request: 15
+  subgraphs:
+    reviews:
+      max_aliases_per_request: 5
+```
+
+Higher values reduce the number of requests at the cost of larger query payloads. Aliases written in
+the client's own query are not counted. A value of `1` (or `0`) sends one `_entities` field per
+request.
+
+<Callout type="warning">
+  Subgraphs often limit the number of aliases in an operation (for example,
+  graphql-armor's max-aliases rule). Set this option at or below that limit for
+  such subgraphs, even if your operations look small. The number of contextual
+  argument groups depends on the response data, so it can grow past the
+  subgraph's limit at any time.
+</Callout>
+
+### `pool_idle_timeout`
+
+- **Type:** `string`
+- **Default:** `50s`
+
+Controls the timeout in duration string format (e.g. `1m` for 1 minute, `30s` for 30 seconds) for
+idle keep-alive connections in the router's connection pool. Connections that are unused for this
+duration will be closed.
+
+This example configuration increases the connection limit for a high-capacity subgraph and sets a
+longer idle timeout.
+
+```yaml title="router.config.yaml"
+traffic_shaping:
+  subgraphs:
+    high_capacity_subgraph:
+      pool_idle_timeout: 90s
+```
+
+### `max_connection_age`
+
+- **Type:** `string`
+- **Default:** disabled
+
+How long a subgraph HTTP connection is reused before it's replaced. Busy connections never go idle,
+so [`pool_idle_timeout`](#pool_idle_timeout) never closes them and they keep sending traffic to the
+same subgraph instance. Behind a load balancer such as a Kubernetes Service, that can keep traffic
+on a failing pod.
+
+With this set, a connection is retired at roughly this age (up to 10% earlier, so connections don't
+all reconnect at once). The age is checked when a request on the connection gets its response. From
+then on, the connection takes no new requests; requests already on it finish normally, and the next
+request opens a new connection, resolving DNS again. Applies to HTTP only, not WebSockets. `0s` is
+not accepted.
+
+This option can only be set under `traffic_shaping.all`.
+
+### `tcp_keepalive`
+
+- **Type:** `string` \| `null`
+- **Default:** `30s`
+
+How long a subgraph connection can sit idle before the operating system sends TCP keepalive probes.
+They repeat at the same interval, and 3 unanswered probes close the connection, so a vanished host is
+noticed in about 2 minutes. The operating system answers the probes, so they don't detect a hung
+subgraph process; use [`http2_keep_alive_interval`](#http2_keep_alive_interval) for that.
+
+Must be at least `1s`, in whole seconds. Set it to `null` to disable TCP keepalive.
+
+This option can only be set under `traffic_shaping.all`.
+
+### `http2_keep_alive_interval`
+
+- **Type:** `string`
+- **Default:** disabled
+
+How often to send HTTP/2 pings on subgraph connections, including idle ones. A ping that isn't
+answered within 20 seconds closes the connection and fails its requests. The subgraph process itself
+has to answer, so this also detects a hung subgraph. Applies to HTTP/2 connections only. `0s` is not
+accepted.
+
+This option can only be set under `traffic_shaping.all`.
+
+```yaml title="router.config.yaml"
+traffic_shaping:
+  all:
+    max_connection_age: 30s
+    tcp_keepalive: 30s
+    http2_keep_alive_interval: 10s
+```
+
+### `request_timeout`
+
+- **Default:** `30s`
+
+Request timeout in duration string format (e.g. `30s` for 30 seconds, `1m` for 1 minute). This
+setting specifies the maximum time the router will wait for a response from a subgraph before timing
+out the request. By default, the router will wait up to 30 seconds for a subgraph to respond.
+
+The timeout covers the whole subgraph request: waiting for a
+[`max_connections_per_host`](#max_connections_per_host) slot (`SUBGRAPH_REQUEST_SLOT_TIMEOUT`),
+receiving the response headers, and reading the response body (`SUBGRAPH_REQUEST_TIMEOUT`). A
+deduplicated request waiting on an identical in-flight request also gives up at its own timeout.
+Over HTTP/2, the router stops reusing a connection after a request on it times out; requests already
+on it finish, and new requests open a fresh connection.
+
+The value for `request_timeout` must be a valid duration string or a VRL expression that evaluates
+to a duration string.
+
+#### Static
+
+- **Type:** `string`
+
+When a static duration string is provided, it sets a fixed timeout for all requests to subgraphs.
+
+```yaml
+traffic_shaping:
+  all:
+    request_timeout: 30s
+```
+
+#### Dynamic
+
+- **Type:** `object`
+
+When an `object` is provided, it must contain a VRL `expression` that evaluates to a duration
+string. The expression is evaluated for each request, allowing for dynamic timeout values based on
+request characteristics.
+
+- `expression`: **(string, required)** A VRL expression that computes the request timeout duration.
+
+Within the `expression`, you have access to the following context:
+
+- `.request`: The incoming HTTP request object, including its headers.
+- `.default`: The default timeout value set at the global level (available for subgraph overrides).
+
+```yaml
+traffic_shaping:
+  all:
+    request_timeout:
+      expression: |
+        if .request.headers."X-Priority" == "high" {
+          "10s"
+        } else {
+          "60s"
+        }
+  subgraphs:
+    product:
+      request_timeout:
+        expression: |
+          if .request.headers."X-Region" == "Europe" {
+            "10s"
+          } else {
+            .default
+          }
+```
+
+This example sets a shorter timeout for high-priority requests based on a custom header, and
+configures the `product` subgraph to have a different timeout for requests originating from Europe.
+
+### `websocket` (Router ↔ Subgraphs)
+
+Controls whether WebSocket-enabled subgraphs (configured under
+[`subscriptions.websocket`](/docs/router/configuration/subscriptions#websocket)) reuse pooled
+connections, whether queries and mutations can also be sent over WebSocket instead of always
+using HTTP, and whether messages are compressed.
+
+For a walkthrough of the resulting routing behavior, see [Connection reuse and execution mode](/docs/router/subscriptions/websockets#connection-reuse-and-execution-mode).
+
+```yaml title="router.config.yaml"
+traffic_shaping:
+  all:
+    pool_idle_timeout: 50s # default
+    websocket:
+      reuse_connections: true
+      execute_mode: reuse_existing
+      permessage_deflate: true
+  subgraphs:
+    payments:
+      pool_idle_timeout: 5s
+      websocket:
+        reuse_connections: false
+        execute_mode: websocket
+        permessage_deflate: false
+```
+
+#### `websocket.reuse_connections`
+
+- **Type:** `boolean`
+- **Default:** `true`
+
+When `true`, WebSocket operations that share the same subgraph, resolved WebSocket endpoint, and
+connection fingerprint (see below) multiplex over one pooled, initialized connection instead of each
+opening a dedicated socket. When `false`, every WebSocket operation opens and owns its own
+connection, and nothing is inserted into the shared pool.
+
+#### `websocket.execute_mode`
+
+- **Type:** `"http" | "reuse_existing" | "websocket"`
+- **Default:** `"http"`
+
+Controls how **queries and mutations** are transported for WebSocket-enabled subgraphs. This has no
+effect on subscriptions, which always use WebSocket.
+
+- **`http`** - queries and mutations always use HTTP, even when a matching WebSocket connection is
+  open. Subscriptions still pool their connection when `reuse_connections` is `true`.
+- **`reuse_existing`** - queries and mutations use an already-initialized matching pooled WebSocket
+  connection when one is available, and use HTTP in case there is none available. This never opens or waits for a new
+  WebSocket connection, so a request is never delayed by a handshake.
+- **`websocket`** - queries and mutations always use WebSocket, initializing or joining a pooled
+  connection when `reuse_connections` is `true`, or opening a dedicated connection when it's `false`.
+  The first operation for a given identity initializes the connection; concurrent operations join
+  that initialization instead of opening duplicate connections.
+
+Once an operation is sent over WebSocket, transport failures and timeouts are returned to the client
+without retrying over HTTP - this avoids executing a mutation twice after an uncertain send.
+
+Pooled WebSocket connections use the effective `pool_idle_timeout` for the same subgraph and close after being idle for that duration. Active
+operations keep the connection open regardless of the timeout.
+
+#### `websocket.permessage_deflate`
+
+- **Type:** `boolean`
+- **Default:** `false`
+
+Offers the [`permessage-deflate`](https://datatracker.ietf.org/doc/html/rfc7692) extension when
+connecting to WebSocket-enabled subgraphs. When the subgraph accepts the offer, messages are
+compressed in both directions. A subgraph that does not support the extension declines the offer and
+the connection continues uncompressed. When omitted in a per-subgraph override, the value falls back
+to the one in `all`.
+
+Compression trades CPU and memory for bandwidth. Each compressed connection allocates its own
+compressor and decompressor, which use about 420KiB together.
+
+To accept the extension from clients connecting to the router, see
+[`websocket.permessage_deflate`](/docs/router/subscriptions/websockets#permessage_deflate).
+
+#### Connection fingerprint
+
+The dedupe/pooling fingerprint is built from the headers selected by
+[`router.dedupe.headers`](#routerdedupeheaders), even when inbound request deduplication itself is
+disabled. If you use a custom header selection, make sure it includes every header that affects
+connection-scoped authentication, authorization, cookies, or tenant identity - for example:
+
+```yaml
+traffic_shaping:
+  router:
+    dedupe:
+      headers:
+        include: [authorization, cookie, x-tenant]
+```
+
+Operations with different identities (different fingerprints) never share a pooled connection, even
+for the same subgraph and endpoint.
+
+### `tls` (Router ↔ Subgraphs)
+
+Use these configuration fields to configure TLS for outbound requests from the router to subgraphs. For a
+conceptual overview and step-by-step setup, see [TLS & mTLS](/docs/router/security/tls).
+
+- `all.tls`: global default TLS config for all subgraphs.
+- `subgraphs.<name>.tls`: per-subgraph override.
+
+Supported fields:
+
+- `cert_file` (optional): Trusted subgraph CA certificate file path, or a list of certificate file
+  paths.
+- `client_auth.cert_file` + `client_auth.key_file` (optional): Router client certificate and key
+  for mTLS to subgraphs.
+- `insecure_skip_ca_verification` (optional, default `false`): Disables server certificate
+  verification.
+
+When both `all.tls` and `subgraphs.<name>.tls` are set, the subgraph config overrides the matching
+global fields. Fields not set in the subgraph config fall back to `all.tls`.
+
+```yaml title="router.config.yaml"
+traffic_shaping:
+  all:
+    tls:
+      cert_file: /etc/router/tls/subgraph-ca.crt
+  subgraphs:
+    payments:
+      tls:
+        cert_file: /etc/router/tls/payments-ca.crt
+    accounts:
+      tls:
+        cert_file: /etc/router/tls/accounts-ca.crt
+        client_auth:
+          cert_file: /etc/router/tls/router-client.crt
+          key_file: /etc/router/tls/router-client.key
+```
+
+<Callout type="warning">
+  `insecure_skip_ca_verification: true` should only be used for local
+  development or controlled testing. It disables verification of subgraph server
+  certificates.
+</Callout>

@@ -1,0 +1,278 @@
+---
+title: "coprocessor"
+---
+
+The `coprocessor` configuration enables external request hooks in Hive Router.
+
+For docs and usage guidance, see
+**[Coprocessors](/docs/router/customizations/coprocessors)**.
+
+## Top-level options
+
+### `url`
+
+- **Type:** `string`
+- **Required:** Yes
+
+Endpoint of the external coprocessor service.
+
+Supported formats:
+
+- `http://host[:port][/path]`
+- `https://host[:port][/path]`
+- `unix:///absolute/path/to/socket.sock`
+- `unix:///absolute/path/to/socket.sock?path=/request/path`
+
+For HTTPS endpoints, the certificate is verified against the system root certificates by default.
+Use the [`tls`](#tls) option to configure custom certificate authorities or client certificates.
+
+### `protocol`
+
+- **Type:** `string`
+- **Required:** Yes
+- **Allowed values:** `http1`, `h2c`, `http2`
+
+Transport protocol used to call the coprocessor endpoint.
+
+- `http1` = HTTP/1.1 over TCP
+- `h2c` = HTTP/2 cleartext over TCP
+- `http2` = HTTP/2 over TLS; requires an `https://` URL
+
+### `tls`
+
+- **Type:** `object`
+- **Default:** System root certificates for HTTPS; no client certificate
+
+TLS settings for an `https://` coprocessor endpoint. This setting is independent of
+`traffic_shaping.all.tls`; it does not inherit the subgraph TLS configuration. When omitted, the
+coprocessor certificate is verified using the system root certificates.
+
+Set `cert_file` to trust custom CA certificates. For mutual TLS, set `client_auth.cert_file` and
+`client_auth.key_file` to the client certificate and private key. For the available file formats,
+see [subgraph TLS configuration](/docs/router/security/tls#custom-or-self-signed-ca).
+
+### `timeout`
+
+- **Type:** `string`
+- **Default:** `1s`
+
+Timeout for a single coprocessor call.
+
+Examples: `100ms`, `1s`, `2s`.
+
+### `stages`
+
+- **Type:** `object`
+- **Default:** `{}`
+
+Stage-specific configuration.
+
+Top-level keys:
+
+- `router`
+- `graphql`
+
+## Stage structure
+
+```yaml title="router.config.yaml"
+coprocessor:
+  url: https://coprocessor.example.com:8443/hook
+  protocol: http2
+  timeout: 1s
+  tls:
+    cert_file: /etc/router/tls/coprocessor-ca.crt
+  stages:
+    router:
+      request: {}
+      response: {}
+    graphql:
+      request: {}
+      analysis: {}
+      response: {}
+```
+
+All stages are optional. A stage runs only if its object is configured.
+
+---
+
+## Stage options
+
+Each stage supports two keys:
+
+- `condition`
+- `include`
+
+### `condition`
+
+- **Type:** `boolean | expression`
+- **Default:** `true`
+
+If set, the stage runs only when the condition evaluates to `true`.
+
+Example:
+
+```yaml
+stages:
+  router:
+    request:
+      condition:
+        expression: .request.method == "POST"
+```
+
+### `include`
+
+- **Type:** stage-specific object
+- **Default:** all include fields disabled
+
+Selects which fields Hive Router sends to your coprocessor for that stage.
+
+Important: `include` controls what is sent to the coprocessor. It does not define all mutation
+permissions on returned data.
+
+## `router` stage options
+
+### `router.request`
+
+For WebSocket connections, this hook runs once on the HTTP upgrade request. The request context is
+shared by all operations on that connection, so context entries set by this hook on the upgrade
+request are visible to the per-operation stages (`graphql.request`, `graphql.analysis` and
+`graphql.response`) of every operation on the connection.
+
+```yaml
+include:
+  body: true
+  headers: true
+  method: true
+  path: true
+  context: true # false or a list of keys
+```
+
+### `router.response`
+
+```yaml
+include:
+  body: true
+  headers: true
+  status_code: true
+  context: true # false or a list of keys
+```
+
+## `graphql` stage options
+
+### `graphql.request`
+
+```yaml
+include:
+  body: true # false or a list ["query", "operationName", "variables", "extensions"]
+  headers: true
+  method: true
+  path: true
+  sdl: true
+  context: true # false or a list of keys
+```
+
+### `graphql.analysis`
+
+```yaml
+include:
+  body: true # false or a list ["query", "operationName", "variables", "extensions"]
+  headers: true
+  method: true
+  path: true
+  sdl: true
+  context: true # false or a list of keys
+```
+
+### `graphql.response`
+
+```yaml
+include:
+  body: true # false
+  headers: true
+  status_code: true
+  sdl: true
+  context: true # false or a list ["key1", "key2"]
+```
+
+## Selection formats
+
+### `context` selection
+
+`context` supports three forms:
+
+- `false` - include no context
+- `true` - include full context
+- list of keys - include selected keys only
+
+```yaml
+context: false
+# or
+context: true
+# or
+context:
+  - hive::progressive_override::labels_to_override
+  - hive::operation::name
+```
+
+### GraphQL `body` selection
+
+For `graphql.request.include.body` and `graphql.analysis.include.body`:
+
+- `false` - include no body fields
+- `true` - include all body fields
+- list - include selected body fields
+
+Allowed list values:
+
+- `query`
+- `operationName`
+- `variables`
+- `extensions`
+
+```yaml
+body: false
+# or
+body: true
+# or
+body: [query, variables, operationName]
+```
+
+## Full example
+
+```yaml title="router.config.yaml"
+coprocessor:
+  url: unix:///tmp/hive-coprocessor.sock?path=/coprocessor
+  protocol: h2c
+  timeout: 1s
+  stages:
+    router:
+      request:
+        condition:
+          expression: .request.method == "POST"
+        include:
+          headers: true
+          method: true
+          path: true
+          context:
+            - hive::operation::name
+      response:
+        include:
+          headers: true
+          status_code: true
+    graphql:
+      request:
+        include:
+          body: [query, operationName, variables, extensions]
+          headers: true
+          context: true
+      analysis:
+        include:
+          body: [query]
+          context:
+            - your.custom_key
+      response:
+        include:
+          body: true
+          headers: true
+          status_code: true
+```

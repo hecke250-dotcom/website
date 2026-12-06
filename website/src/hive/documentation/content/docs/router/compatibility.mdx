@@ -1,0 +1,64 @@
+---
+title: "Compatibility"
+description:
+  Which Apollo Federation features Hive Router supports, for both Federation v1 and Federation v2 subgraphs, and the specification version that introduced each.
+---
+
+import { Callout } from "@hive/design-system/hive-components/callout";
+
+This page describes which [Federation](/federation) features are supported by Hive Router,
+along with the current implementation status of each.
+
+Hive Router runs **Federation v1 and Federation v2 subgraphs**. Federation features are shipped over time as
+part of the [Federation specification versions](https://www.apollographql.com/docs/graphos/schema-design/federated-schemas/reference/versions),
+so each feature below is mapped to the version that introduced it.
+
+<Callout title="Federation v1 subgraphs are supported" type="info">
+  Subgraphs written for Federation v1 and for Federation v2 both work with Hive
+  Router, and you can mix them in one supergraph. What matters is how the
+  supergraph was composed: compose it with [Hive Console](/docs/schema-registry),
+  [`@theguild/federation-composition`](https://github.com/graphql-hive/federation-composition)
+  or Apollo's `@apollo/composition` (the library behind Rover), all of which
+  accept Federation v1 subgraphs.
+
+  The only thing Hive Router does not run is a supergraph produced by the legacy
+  `@apollo/federation` composition library, which Apollo replaced with
+  `@apollo/composition` when it released Federation v2 and has not maintained
+  since 2023.
+
+  Hive Console still offers composing with `@apollo/federation`, for historical
+  reasons and for teams on old Apollo Gateway versions. If your project uses it,
+  switch the project to Hive's native composition before serving its supergraph
+  with Hive Router.
+</Callout>
+
+## Status Legend
+
+| Icon | Meaning               |
+| ---- | --------------------- |
+| ✅   | Fully supported       |
+| ⏳   | Planned / In progress |
+
+## Feature Support
+
+| Feature                                                                                          | Status | Notes                                                                                | Federation Version  |
+| ------------------------------------------------------------------------------------------------ | :----: | ------------------------------------------------------------------------------------ | ------------------- |
+| **Federation v2 base** (`@key`, `@external`, `@requires`, `@provides`, `@shareable` foundations) |   ✅   | Base specification supported by Hive Router                                          | v2.0                |
+| **Custom directives** (`@composeDirective`)                                                      |   ✅   | Fully supported                                                                      | v2.1                |
+| **`@shareable`**                                                                                 |   ✅   | Fully supported                                                                      | v2.2                |
+| **`@interfaceObject`**                                                                           |   ✅   | Fully supported                                                                      | v2.3                |
+| **Subscriptions**                                                                                |   ✅   | Fully supported. See [Subscriptions](/docs/router/subscriptions).                    | v2.4                |
+| **Authentication directives** (`@authenticated`, `@requiresScopes`, JWT)                         |   ✅   | Fully supported. See [JWT Authentication](/docs/router/security/jwt-authentication). | v2.5                |
+| **Authorization** (`@policy`)                                                                    |   ✅   | Fully supported. See [Custom Authorization Policies](/docs/router/security/policy).  | v2.6                |
+| **Progressive `@override`**                                                                      |   ✅   | Fully supported                                                                      | v2.7                |
+| **Contextual arguments** (`@context` / `@fromContext`)                                           |   ✅   | Fully supported. See [Contextual Arguments](/docs/router/guides/contextual-arguments). | v2.8                |
+| **Demand control** (`@cost` / `@listSize`)                                                       |   ✅   | Fully supported. See [Demand Control](/docs/router/security/demand-control).         | v2.9                |
+| **Apollo Connectors** (REST connectors)                                                          |   ⏳   | Not supported at the moment                                                          | v2.10, v2.11, v2.13 |
+| **Response caching** (`@cacheTag`)                                                               |   ⏳   | Not supported yet                                                                    | v2.12               |
+
+<Callout type="info">
+  We continuously run the [Federation Gateway
+  Audit](https://the-guild.dev/graphql/hive/federation-gateway-audit) to verify
+  Hive Router's compliance with the federation ecosystem, including every day
+  use-cases and edge-cases that our users encounter.
+</Callout>

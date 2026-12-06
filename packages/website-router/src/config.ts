@@ -1,0 +1,122 @@
+export type RewriteRecord = {
+  rewrite: string;
+  preserveSearch?: boolean;
+  crisp?: { segments: string[] };
+  sitemap?: boolean;
+};
+export type RedirectRecord = {
+  redirect: string;
+  status?: number;
+  /** Append the rest of the request path (and its query) to the target. */
+  preservePath?: boolean;
+};
+export type WebsiteRecord = RewriteRecord | RedirectRecord;
+
+export const jsonConfig = {
+  // Change if you wish to invalidate/drop all caches for all websites
+  cacheStorageId: 101,
+  publicDomain: 'the-guild.dev',
+  clientToWorkerMaxAge: 60,
+  cfFetchCacheTtl: 60,
+  crispWebsiteId: 'af9adec5-ddfa-4db9-a4a3-25769daf2fc2',
+  fallbackRoute: {
+    rewrite: 'guild-dev-website.pages.dev',
+    crisp: {
+      segments: ['guild-website'],
+    },
+  } satisfies RewriteRecord,
+  mappings: {
+    // Rewrites
+    '/graphql/shield': {
+      redirect: 'https://github.com/maticzav/graphql-shield',
+      status: 302,
+    },
+    '/graphql/hive/federation-gateway-audit': {
+      rewrite: 'federation-gateway-compatibility.pages.dev',
+      crisp: { segments: ['hive-website'] },
+      sitemap: false,
+    },
+    '/graphql/hive/federation-gateway-performance': {
+      rewrite: 'federation-gateway-benchmark.pages.dev',
+      crisp: { segments: ['hive-website'] },
+      sitemap: false,
+    },
+    '/graphql/hive/federation-playground': {
+      rewrite: 'federation-playground.pages.dev',
+      crisp: { segments: ['hive-website'] },
+      sitemap: false,
+    },
+    // Permanent: Hive Gateway's docs are its home (a 302 kept the old URL alive).
+    '/graphql/gateway': {
+      redirect: 'https://the-guild.dev/graphql/hive/docs/gateway',
+    },
+    // feTS lives on its own domain, with the same paths. Serving a copy here
+    // gave search engines two sites with the same pages.
+    '/openapi/fets': {
+      redirect: 'https://fets.dev',
+      preservePath: true,
+    },
+    '/heltin': {
+      rewrite: 'heltin.pages.dev',
+      crisp: {
+        segments: ['heltin'],
+      },
+      sitemap: false, // TODO: change to true when we have docs
+    },
+    // Redirects
+    // Pages removed in the 2026 redesign
+    '/about-us': {
+      redirect: 'https://the-guild.dev',
+    },
+    '/blog/tag': {
+      redirect: 'https://the-guild.dev/blog',
+    },
+    // Blog posts that moved to the Hive blog
+    '/blog/graphql-eslint-3.14': {
+      redirect: 'https://the-guild.dev/graphql/hive/blog/graphql-eslint-3.14',
+    },
+    '/blog/state-of-graphql-gateways-in-2023': {
+      redirect: 'https://the-guild.dev/graphql/hive/blog/state-of-graphql-gateways-in-2023',
+    },
+    '/blog/supercharge-your-subgraph-with-hive': {
+      redirect: 'https://the-guild.dev/graphql/hive/blog/supercharge-your-subgraph-with-hive',
+    },
+    '/bob': {
+      redirect: 'https://github.com/kamilkisiela/bob',
+      status: 302,
+    },
+    '/fets': {
+      redirect: 'https://fets.dev',
+      status: 302,
+    },
+    '/chat': {
+      redirect: 'https://go.crisp.chat/chat/embed/?website_id=af9adec5-ddfa-4db9-a4a3-25769daf2fc2',
+      status: 302,
+    },
+    '/newsletter': {
+      redirect: 'https://newsletter.the-guild.dev',
+    },
+    '/twitter': {
+      redirect: 'https://twitter.com/TheGuildDev',
+      status: 302,
+    },
+    '/discord': {
+      redirect: 'https://discord.com/invite/xud7bH9',
+      status: 302,
+    },
+    '/youtube': {
+      redirect: 'https://youtube.com/watch?v=d_GBgH-L5c4&list=PLhCf3AUOg4PgQoY_A6xWDQ70yaNtPYtZd',
+      status: 302,
+    },
+    '/linkedin': {
+      redirect: 'https://linkedin.com/company/the-guild-software',
+      status: 302,
+    },
+    '/stellate': {
+      redirect: 'https://stellate.co?utm_source=theguild&utm_medium=redirect&utm_campaign=router',
+      status: 302,
+    },
+  } satisfies Record<string, WebsiteRecord>,
+};
+
+export type InjectedJsonConfig = typeof jsonConfig;
